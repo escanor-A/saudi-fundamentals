@@ -3,14 +3,16 @@
 """
 saudi_fundamentals.py
 أداة صغيرة تجيب البيانات الأساسية لأي سهم من Yahoo Finance:
-السعر الحالي، EPS (TTM)، التوزيعات السنوية، عائد التوزيعات،
-مكرر الربحية P/E (TTM)، وصافي الربح (آخر سنة مالية).
+السعر الحالي، التغير اليومي (بالرقم والنسبة)، EPS (TTM)، عائد الأرباح،
+التوزيعات السنوية، عائد التوزيعات، مكرر الربحية P/E (TTM)،
+وصافي الربح (آخر سنة مالية).
 
 الاستخدام:
     python3 saudi_fundamentals.py                    # الافتراضي 2222.SR (أرامكو)
     python3 saudi_fundamentals.py AAPL
     python3 saudi_fundamentals.py 2222.SR AAPL --csv out.csv
     python3 saudi_fundamentals.py 1120.SR --verbose
+    python3 saudi_fundamentals.py '^TASI.SR'            # مؤشر تداول
 
 المصدر: Yahoo Finance. الأرقام ممكن تكون متأخرة أو مش محدّثة،
 ومش نصيحة استثمارية.
@@ -143,6 +145,12 @@ def from_yfinance(symbol, notes):
         ),
         "dividend_yield_raw": num(info.get("dividendYield")),
         "pe_ttm": num(info.get("trailingPE")),
+        "prev_close": first_num(
+            info.get("previousClose"),
+            info.get("regularMarketPreviousClose"),
+        ),
+        "change": num(info.get("regularMarketChange")),
+        "change_pct": num(info.get("regularMarketChangePercent")),
         "net_income": net_income,
         "net_income_period": net_income_period,
     }
@@ -205,22 +213,52 @@ def quote_summary_module(symbol, opener, crumb, module):
     return result[0].get(module) or {}
 
 
-def from_yahoo_raw(symbol, notes):
-    """الخطة البديلة: نفس الأرقام من endpoints ياهو مباشرة."""
-    out = {}
+def chart_snapshot(symbol, notes=None):
+    """السعر والتغير اليومي وإغلاق الجلسة السابقة من endpoint الشارت.
 
-    # 1) السعر والاسم والعملة
+    بيرجّع قاموس (ممكن يكون فاضي لو الطلب فشل). التغير بيُحسب من
+    السعر − إغلاق الجلسة السابقة لو ياهو مارجّعش الحقل جاهز.
+    """
     try:
         chart = get_json(
             "https://query1.finance.yahoo.com/v8/finance/chart/"
             f"{urllib.parse.quote(symbol)}?range=1d&interval=1d"
         )
         meta = chart["chart"]["result"][0]["meta"]
-        out["price"] = num(meta.get("regularMarketPrice"))
-        out["currency"] = meta.get("currency")
-        out["name"] = meta.get("longName") or meta.get("shortName")
     except Exception as exc:
-        notes.append(f"chart فشل ({type(exc).__name__})")
+        if notes is not None:
+            notes.append(f"chart فشل ({type(exc).__name__})")
+        return {}
+
+    price = num(meta.get("regularMarketPrice"))
+    prev_close = first_num(meta.get("previousClose"), meta.get("chartPreviousClose"))
+    change = num(meta.get("regularMarketChange"))
+    change_pct = num(meta.get("regularMarketChangePercent"))
+    if change is None and price is not None and prev_close is not None:
+        change = price - prev_close
+    if change_pct is None and change is not None and prev_close:
+        change_pct = change / prev_close * 100
+    if change is not None:
+        change = round(change, 4)
+    if change_pct is not None:
+        change_pct = round(change_pct, 4)
+
+    return {
+        "price": price,
+        "currency": meta.get("currency"),
+        "name": meta.get("longName") or meta.get("shortName"),
+        "prev_close": prev_close,
+        "change": change,
+        "change_pct": change_pct,
+    }
+
+
+def from_yahoo_raw(symbol, notes):
+    """الخطة البديلة: نفس الأرقام من endpoints ياهو مباشرة."""
+    out = {}
+
+    # 1) السعر والتغير اليومي والاسم والعملة
+    out.update(chart_snapshot(symbol, notes))
 
     # 2) القوائم المالية و EPS والتوزيعات (مش محتاج crumb)
     try:
@@ -269,10 +307,12 @@ def from_yahoo_raw(symbol, notes):
             (summary.get("trailingAnnualDividendYield") or {}).get("raw"),
         )
         if out.get("net_income") is None:
-            out["net_income"] = num(
+            fallback_income = num(
                 (stats.get("netIncomeToCommon") or {}).get("raw")
             )
-            out["net_income_period"] = "TTM"
+            if fallback_income is not None:
+                out["net_income"] = fallback_income
+                out["net_income_period"] = "TTM"
     except Exception as exc:
         notes.append(f"quoteSummary فشل ({type(exc).__name__})")
 
@@ -303,33 +343,69 @@ def build_record(symbol, verbose=False):
     pe_ttm = pick("pe_ttm")
     net_income = pick("net_income")
     net_income_period = pick("net_income_period")
+    prev_close = pick("prev_close")
+    change = pick("change")
+    change_pct = pick("change_pct")
 
-    # عائد التوزيعات: ياهو أحيانًا بيرجّعه كسر (0.052) وأحيانًا نسبة (5.2)
-    yield_raw = first_num(data.get("dividend_yield_raw"), raw.get("dividend_yield_raw"))
+    # التغير اليومي: لو yfinance مارجّعتهوش، نجيبه من الشارت
+    if change is None or change_pct is None:
+        snapshot = chart_snapshot(symbol, notes)
+        if price is None:
+            price = snapshot.get("price")
+        if prev_close is None:
+            prev_close = snapshot.get("prev_close")
+        if change is None:
+            change = snapshot.get("change")
+        if change_pct is None:
+            change_pct = snapshot.get("change_pct")
+
+    if change is None and price is not None and prev_close is not None:
+        change = price - prev_close
+        notes.append("التغير محسوب من السعر − إغلاق الجلسة السابقة")
+    if change_pct is None and change is not None and prev_close:
+        change_pct = change / prev_close * 100
+    if change is not None:
+        change = round(change, 4)
+    if change_pct is not None:
+        change_pct = round(change_pct, 4)
+
+    # عائد التوزيعات = التوزيع ÷ السعر × 100
     dividend_yield = None
-    if yield_raw is not None:
-        computed = None
-        if dividend_rate and price:
-            computed = dividend_rate / price * 100
-        if yield_raw <= 1.0 and (computed is None or computed > 1.5):
-            dividend_yield = yield_raw * 100
-        else:
-            dividend_yield = yield_raw
-    elif dividend_rate and price:
-        dividend_yield = dividend_rate / price * 100
-        notes.append("عائد التوزيعات محسوب من التوزيع ÷ السعر")
+    if dividend_rate is not None and price:
+        dividend_yield = round(dividend_rate / price * 100, 4)
+    else:
+        yield_raw = first_num(
+            data.get("dividend_yield_raw"), raw.get("dividend_yield_raw")
+        )
+        if yield_raw is not None:
+            # ياهو أحيانًا بيرجّعه كسر (0.052) وأحيانًا نسبة (5.2)
+            dividend_yield = yield_raw * 100 if yield_raw <= 1.0 else yield_raw
+            notes.append(
+                "عائد التوزيعات من ياهو مباشرة، مش محسوب (التوزيع أو السعر ناقص)"
+            )
+
+    # عائد الأرباح = EPS ÷ السعر × 100
+    earnings_yield = None
+    if eps_ttm is not None and price:
+        earnings_yield = round(eps_ttm / price * 100, 4)
 
     # لو مفيش P/E بس فيه سعر و EPS نحسبه
     if pe_ttm is None and price and eps_ttm and eps_ttm > 0:
-        pe_ttm = price / eps_ttm
+        pe_ttm = round(price / eps_ttm, 4)
         notes.append("P/E محسوب من السعر ÷ EPS")
+
+    notes = list(dict.fromkeys(notes))  # من غير تكرار
 
     record = {
         "symbol": symbol.upper(),
         "name": name,
         "currency": currency,
         "price": price,
+        "prev_close": prev_close,
+        "change": change,
+        "change_pct": change_pct,
         "eps_ttm": eps_ttm,
+        "earnings_yield": earnings_yield,
         "dividend_rate": dividend_rate,
         "dividend_yield": dividend_yield,
         "pe_ttm": pe_ttm,
@@ -351,10 +427,34 @@ def fmt(value, digits=2, suffix=""):
     return f"{value:,.{digits}f}{suffix}"
 
 
+def signed(value, digits=2, suffix=""):
+    """زي fmt بس بيحط + قدام الموجب. الصفر من غير إشارة."""
+    if value is None:
+        return None
+    sign = "+" if value > 0 else ""
+    return f"{sign}{value:,.{digits}f}{suffix}"
+
+
+def fmt_change(change, change_pct, currency=""):
+    """التغير اليومي: الرقم والنسبة، أو «غير متاح» لو الاتنين ناقصين."""
+    number = signed(change, 2, f" {currency}".rstrip())
+    percent = signed(change_pct, 2, "%")
+    if number is None and percent is None:
+        return NOT_AVAILABLE
+    if number is None:
+        return f"({percent})"
+    if percent is None:
+        return number
+    return f"{number} ({percent})"
+
+
 def print_table(record):
     currency = record["currency"] or ""
     name = record["name"] or ""
     title = record["symbol"] + (f"  —  {name}" if name else "")
+
+    # المؤشر مش بيتداول بعملة، تغيره بالنقاط
+    change_currency = "" if record["symbol"].startswith("^") else currency
 
     net_income_label = "Net income"
     if record["net_income_period"]:
@@ -362,7 +462,12 @@ def print_table(record):
 
     rows = [
         ("Price", fmt(record["price"], 2, f" {currency}".rstrip())),
+        (
+            "Change (1d)",
+            fmt_change(record["change"], record["change_pct"], change_currency),
+        ),
         ("EPS (TTM)", fmt(record["eps_ttm"])),
+        ("Earnings yield", fmt(record["earnings_yield"], 2, "%")),
         ("Dividend (annual)", fmt(record["dividend_rate"], 2, f" {currency}".rstrip())),
         ("Dividend yield", fmt(record["dividend_yield"], 2, "%")),
         ("P/E (TTM)", fmt(record["pe_ttm"])),
@@ -396,7 +501,14 @@ def to_csv_row(record):
         "name": record["name"] or "",
         "currency": record["currency"] or "",
         "price": record["price"] if record["price"] is not None else "",
+        "change": record["change"] if record["change"] is not None else "",
+        "change_pct": record["change_pct"]
+        if record["change_pct"] is not None
+        else "",
         "eps_ttm": record["eps_ttm"] if record["eps_ttm"] is not None else "",
+        "earnings_yield_pct": record["earnings_yield"]
+        if record["earnings_yield"] is not None
+        else "",
         "dividend_annual": record["dividend_rate"]
         if record["dividend_rate"] is not None
         else "",
