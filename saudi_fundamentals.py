@@ -5,7 +5,8 @@ saudi_fundamentals.py
 أداة صغيرة تجيب البيانات الأساسية لأي سهم من Yahoo Finance:
 السعر الحالي، التغير اليومي (بالرقم والنسبة)، EPS (TTM)، عائد الأرباح،
 التوزيعات السنوية، عائد التوزيعات، مكرر الربحية P/E (TTM)،
-وصافي الربح (آخر سنة مالية).
+وصافي الربح (آخر سنة مالية)، ونطاق سعر عادل بمكرر ربحية
+وبعائد توزيعات تختاره أنت (تقدير، مش قيمة حقيقية).
 
 الاستخدام:
     python3 saudi_fundamentals.py                    # الافتراضي 2222.SR (أرامكو)
@@ -13,6 +14,8 @@ saudi_fundamentals.py
     python3 saudi_fundamentals.py 2222.SR AAPL --csv out.csv
     python3 saudi_fundamentals.py 1120.SR --verbose
     python3 saudi_fundamentals.py '^TASI.SR'            # مؤشر تداول
+    python3 saudi_fundamentals.py 2222.SR --pe-min 12 --pe-max 15
+    python3 saudi_fundamentals.py 2222.SR --yield-min 4 --yield-max 5
 
 المصدر: Yahoo Finance. الأرقام ممكن تكون متأخرة أو مش محدّثة،
 ومش نصيحة استثمارية.
@@ -35,6 +38,9 @@ UA = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 TIMEOUT = 20
+# افتراضات التقييم الافتراضية: مكرر الربحية وعائد التوزيعات المطلوب (بالنسبة المئوية)
+DEFAULT_PE_RANGE = (14.0, 16.0)
+DEFAULT_YIELD_RANGE = (4.5, 5.5)
 
 
 # --------------------------------------------------------------------------
@@ -322,7 +328,32 @@ def from_yahoo_raw(symbol, notes):
 # --------------------------------------------------------------------------
 # تجميع السجل
 # --------------------------------------------------------------------------
-def build_record(symbol, verbose=False):
+def fair_value_ranges(eps, dividend, pe_range, yield_range):
+    """نطاق سعر عادل من المكرر ومن التوزيعات.
+
+    من المكرر: السعر = EPS × المكرر (أدنى … أعلى).
+    من التوزيعات: السعر = التوزيع ÷ العائد المطلوب؛ العائد الأعلى بيدي سعر أقل.
+    بيرجّع (pe_low, pe_high, div_low, div_high)، وأي نطاق مش ممكن يبقى None.
+    """
+    pe_low = pe_high = None
+    if eps is not None and eps > 0:
+        pe_low = round(eps * pe_range[0], 4)
+        pe_high = round(eps * pe_range[1], 4)
+
+    div_low = div_high = None
+    if dividend is not None and dividend > 0:
+        div_low = round(dividend / (yield_range[1] / 100), 4)
+        div_high = round(dividend / (yield_range[0] / 100), 4)
+
+    return pe_low, pe_high, div_low, div_high
+
+
+def build_record(
+    symbol,
+    verbose=False,
+    pe_range=DEFAULT_PE_RANGE,
+    yield_range=DEFAULT_YIELD_RANGE,
+):
     notes = []
     data = from_yfinance(symbol, notes)
     primary_ok = bool(data) and data.get("price") is not None
@@ -394,6 +425,11 @@ def build_record(symbol, verbose=False):
         pe_ttm = round(price / eps_ttm, 4)
         notes.append("P/E محسوب من السعر ÷ EPS")
 
+    # نطاق السعر العادل (تقدير من افتراضات المستخدم، مش قيمة حقيقية)
+    pe_low, pe_high, div_low, div_high = fair_value_ranges(
+        eps_ttm, dividend_rate, pe_range, yield_range
+    )
+
     notes = list(dict.fromkeys(notes))  # من غير تكرار
 
     record = {
@@ -411,6 +447,16 @@ def build_record(symbol, verbose=False):
         "pe_ttm": pe_ttm,
         "net_income": net_income,
         "net_income_period": net_income_period,
+        "fair_pe_low": pe_low,
+        "fair_pe_high": pe_high,
+        "fair_div_low": div_low,
+        "fair_div_high": div_high,
+        "assumptions": {
+            "pe_min": pe_range[0],
+            "pe_max": pe_range[1],
+            "yield_min": yield_range[0],
+            "yield_max": yield_range[1],
+        },
         "notes": notes,
     }
     if verbose:
@@ -446,6 +492,25 @@ def fmt_change(change, change_pct, currency=""):
     if percent is None:
         return number
     return f"{number} ({percent})"
+
+
+def fmt_range(low, high, currency=""):
+    """26.04 - 29.76 SAR، أو «غير متاح» لو النطاق مش ممكن."""
+    if low is None or high is None:
+        return NOT_AVAILABLE
+    suffix = f" {currency}".rstrip()
+    return f"{low:,.2f} - {high:,.2f}{suffix}"
+
+
+def range_position(price, low, high):
+    """مكان السعر الحالي من النطاق: جوّاه ولا فوقه ولا تحته وبكام في المية."""
+    if price is None or low is None or high is None:
+        return ""
+    if price < low:
+        return f"below range by {(low - price) / low * 100:.2f}%"
+    if price > high:
+        return f"above range by {(price - high) / high * 100:.2f}%"
+    return "inside range"
 
 
 def print_table(record):
@@ -489,6 +554,39 @@ def print_table(record):
         print(f"  {label:<{width}}   {value}")
     print(line)
 
+    assumptions = record["assumptions"]
+    fair_rows = [
+        (
+            "Current price",
+            fmt(record["price"], 2, f" {currency}".rstrip()),
+            "",
+        ),
+        (
+            f"From P/E {assumptions['pe_min']:g}-{assumptions['pe_max']:g}x",
+            fmt_range(record["fair_pe_low"], record["fair_pe_high"], currency),
+            range_position(
+                record["price"], record["fair_pe_low"], record["fair_pe_high"]
+            ),
+        ),
+        (
+            "From dividend "
+            f"{assumptions['yield_min']:g}%-{assumptions['yield_max']:g}%",
+            fmt_range(record["fair_div_low"], record["fair_div_high"], currency),
+            range_position(
+                record["price"], record["fair_div_low"], record["fair_div_high"]
+            ),
+        ),
+    ]
+
+    fair_width = max([width] + [len(label) for label, _, _ in fair_rows])
+
+    print("  Fair value (تقدير من افتراضاتك، مش قيمة حقيقية):")
+    for label, value, where in fair_rows:
+        line_text = f"  {label:<{fair_width}}   {value}"
+        if where:
+            line_text += f"   ({where})"
+        print(line_text)
+
     for note in record["notes"]:
         print(f"  ملاحظة: {note}")
     print("  المصدر: Yahoo Finance — الأرقام ممكن تكون متأخرة أو مش محدّثة.")
@@ -516,6 +614,18 @@ def to_csv_row(record):
         if record["dividend_yield"] is not None
         else "",
         "pe_ttm": record["pe_ttm"] if record["pe_ttm"] is not None else "",
+        "fair_pe_low": record["fair_pe_low"]
+        if record["fair_pe_low"] is not None
+        else "",
+        "fair_pe_high": record["fair_pe_high"]
+        if record["fair_pe_high"] is not None
+        else "",
+        "fair_div_low": record["fair_div_low"]
+        if record["fair_div_low"] is not None
+        else "",
+        "fair_div_high": record["fair_div_high"]
+        if record["fair_div_high"] is not None
+        else "",
         "net_income": record["net_income"] if record["net_income"] is not None else "",
         "net_income_period": record["net_income_period"] or "",
     }
@@ -543,10 +653,50 @@ def main(argv=None):
     parser.add_argument("--csv", metavar="PATH", help="حفظ النتايج في ملف CSV")
     parser.add_argument("--json", action="store_true", help="طبع JSON بدل الجدول")
     parser.add_argument("--verbose", action="store_true", help="بيّن مصدر البيانات")
+    parser.add_argument(
+        "--pe-min",
+        type=float,
+        default=DEFAULT_PE_RANGE[0],
+        help=f"أقل مكرر ربحية في التقييم (الافتراضي {DEFAULT_PE_RANGE[0]:g})",
+    )
+    parser.add_argument(
+        "--pe-max",
+        type=float,
+        default=DEFAULT_PE_RANGE[1],
+        help=f"أعلى مكرر ربحية في التقييم (الافتراضي {DEFAULT_PE_RANGE[1]:g})",
+    )
+    parser.add_argument(
+        "--yield-min",
+        type=float,
+        default=DEFAULT_YIELD_RANGE[0],
+        help=f"أقل عائد توزيعات مطلوب %% (الافتراضي {DEFAULT_YIELD_RANGE[0]:g})",
+    )
+    parser.add_argument(
+        "--yield-max",
+        type=float,
+        default=DEFAULT_YIELD_RANGE[1],
+        help=f"أعلى عائد توزيعات مطلوب %% (الافتراضي {DEFAULT_YIELD_RANGE[1]:g})",
+    )
     args = parser.parse_args(argv)
 
+    if args.pe_min <= 0 or args.pe_max <= 0 or args.pe_min > args.pe_max:
+        parser.error("--pe-min لازم يكون أكبر من صفر وأصغر من --pe-max")
+    if args.yield_min <= 0 or args.yield_max <= 0 or args.yield_min >= args.yield_max:
+        parser.error("--yield-min لازم يكون أكبر من صفر وأصغر من --yield-max")
+
+    pe_range = (args.pe_min, args.pe_max)
+    yield_range = (args.yield_min, args.yield_max)
+
     symbols = args.symbols or [DEFAULT_SYMBOL]
-    records = [build_record(symbol, verbose=args.verbose) for symbol in symbols]
+    records = [
+        build_record(
+            symbol,
+            verbose=args.verbose,
+            pe_range=pe_range,
+            yield_range=yield_range,
+        )
+        for symbol in symbols
+    ]
 
     if args.json:
         print(json.dumps(records, ensure_ascii=False, indent=2))
