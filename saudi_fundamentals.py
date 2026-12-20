@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import http.cookiejar
 import json
+import os
 import sys
 import urllib.parse
 import urllib.request
@@ -151,6 +153,7 @@ def from_yfinance(symbol, notes):
         ),
         "dividend_yield_raw": num(info.get("dividendYield")),
         "pe_ttm": num(info.get("trailingPE")),
+        "market_cap": num(info.get("marketCap")),
         "prev_close": first_num(
             info.get("previousClose"),
             info.get("regularMarketPreviousClose"),
@@ -296,6 +299,21 @@ def from_yahoo_raw(symbol, notes):
         opener, crumb = yahoo_session()
         stats = quote_summary_module(symbol, opener, crumb, "defaultKeyStatistics")
         summary = quote_summary_module(symbol, opener, crumb, "summaryDetail")
+        price_module = quote_summary_module(symbol, opener, crumb, "price")
+
+        out["market_cap"] = num((price_module.get("marketCap") or {}).get("raw"))
+        if out.get("prev_close") is None:
+            out["prev_close"] = num(
+                (price_module.get("regularMarketPreviousClose") or {}).get("raw")
+            )
+        if out.get("change") is None:
+            out["change"] = num(
+                (price_module.get("regularMarketChange") or {}).get("raw")
+            )
+        if out.get("change_pct") is None:
+            out["change_pct"] = num(
+                (price_module.get("regularMarketChangePercent") or {}).get("raw")
+            )
 
         out["eps_ttm"] = out.get("eps_ttm") or num(
             (stats.get("trailingEps") or {}).get("raw")
@@ -377,6 +395,7 @@ def build_record(
     prev_close = pick("prev_close")
     change = pick("change")
     change_pct = pick("change_pct")
+    market_cap = pick("market_cap")
 
     # التغير اليومي: لو yfinance مارجّعتهوش، نجيبه من الشارت
     if change is None or change_pct is None:
@@ -399,6 +418,20 @@ def build_record(
         change = round(change, 4)
     if change_pct is not None:
         change_pct = round(change_pct, 4)
+
+    # لو yfinance رجّعت حقول ناقصة، نكمّلها من الـ API المباشر
+    if primary_ok and any(
+        value is None for value in (eps_ttm, dividend_rate, pe_ttm, market_cap)
+    ):
+        supplement = from_yahoo_raw(symbol, notes)
+        if eps_ttm is None:
+            eps_ttm = supplement.get("eps_ttm")
+        if dividend_rate is None:
+            dividend_rate = supplement.get("dividend_rate")
+        if pe_ttm is None:
+            pe_ttm = supplement.get("pe_ttm")
+        if market_cap is None:
+            market_cap = supplement.get("market_cap")
 
     # عائد التوزيعات = التوزيع ÷ السعر × 100
     dividend_yield = None
@@ -445,6 +478,7 @@ def build_record(
         "dividend_rate": dividend_rate,
         "dividend_yield": dividend_yield,
         "pe_ttm": pe_ttm,
+        "market_cap": market_cap,
         "net_income": net_income,
         "net_income_period": net_income_period,
         "fair_pe_low": pe_low,
@@ -537,6 +571,15 @@ def print_table(record):
         ("Dividend yield", fmt(record["dividend_yield"], 2, "%")),
         ("P/E (TTM)", fmt(record["pe_ttm"])),
         (
+            "Market cap",
+            human(record["market_cap"])
+            + (
+                f" {currency}"
+                if record["market_cap"] is not None and currency
+                else ""
+            ),
+        ),
+        (
             net_income_label,
             human(record["net_income"])
             + (f" {currency}" if record["net_income"] is not None and currency else ""),
@@ -614,6 +657,7 @@ def to_csv_row(record):
         if record["dividend_yield"] is not None
         else "",
         "pe_ttm": record["pe_ttm"] if record["pe_ttm"] is not None else "",
+        "market_cap": record["market_cap"] if record["market_cap"] is not None else "",
         "fair_pe_low": record["fair_pe_low"]
         if record["fair_pe_low"] is not None
         else "",
@@ -638,6 +682,1011 @@ def write_csv(records, path):
         writer.writeheader()
         writer.writerows(rows)
     print(f"اتحفظ في: {path}")
+
+
+# --------------------------------------------------------------------------
+# الفلتر المالي (screener)
+# --------------------------------------------------------------------------
+DEFAULT_DATA_FILE = "saudi_stocks.csv"
+PIN_STORAGE_KEY = "saudi-fundamentals:pins"
+
+SORT_KEYS = {
+    "symbol": "الرمز",
+    "price": "السعر",
+    "change": "التغير %",
+    "pe": "P/E",
+    "div-yield": "عائد التوزيعات",
+    "earnings-yield": "عائد الأرباح",
+    "market-cap": "القيمة السوقية",
+    "perf-1w": "أداء أسبوع",
+    "perf-1m": "أداء شهر",
+    "perf-3m": "أداء 3 شهور",
+    "perf-1y": "أداء سنة",
+}
+
+# نوافذ الأداء التاريخي: اسم الحقل وعدد الأيام
+PERF_WINDOWS = (("perf_1w", 7), ("perf_1m", 30), ("perf_3m", 90), ("perf_1y", 365))
+
+
+def parse_size(value):
+    """'5b' أو '5000000000' أو '1.2T' -> رقم. بيرجّع None لو مش رقم."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip().lower().replace(",", "").replace("_", "")
+    factor = 1.0
+    for suffix, multiplier in (("t", 1e12), ("b", 1e9), ("m", 1e6), ("k", 1e3)):
+        if text.endswith(suffix):
+            factor = multiplier
+            text = text[:-1]
+            break
+    try:
+        return float(text) * factor
+    except ValueError:
+        return None
+
+
+def load_symbols(path):
+    """يقرا ملف رموز: CSV بعمود symbol (وأي أعمدة تانية زي name_ar)، أو سطر لكل رمز.
+
+    بيرجّع لستة (symbol, name_ar, name_en). الأكواد الرقمية بتتحول لـ .SR أوتوماتيك.
+    """
+    rows = []
+    with open(path, encoding="utf-8-sig") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [part.strip() for part in line.split(",")]
+            head = parts[0].lower()
+            if head in ("symbol", "رمز", "الرمز"):
+                continue
+            symbol = parts[0]
+            if not symbol:
+                continue
+            name_ar = parts[1] if len(parts) > 1 else ""
+            name_en = parts[2] if len(parts) > 2 else ""
+            if symbol.isdigit():
+                symbol += ".SR"
+            rows.append((symbol.upper(), name_ar, name_en))
+    return rows
+
+
+def default_data_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), DEFAULT_DATA_FILE)
+
+
+def price_history(symbol, notes=None):
+    """إغلاقات سنتين (تاريخ، إغلاق) من endpoint الشارت. لستة فاضية لو فشل.
+
+    سنتين مش سنة، عشان نافذة السنة تكون كاملة حتى مع أيام الإجازات.
+    """
+    url = (
+        "https://query1.finance.yahoo.com/v8/finance/chart/"
+        f"{urllib.parse.quote(symbol)}?range=2y&interval=1d"
+    )
+    try:
+        payload = get_json(url)
+        result = payload["chart"]["result"][0]
+        stamps = result.get("timestamp") or []
+        closes = (result.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
+    except Exception as exc:
+        if notes is not None:
+            notes.append(f"تاريخ الأسعار فشل ({type(exc).__name__})")
+        return []
+
+    rows = []
+    for stamp, close in zip(stamps, closes):
+        value = num(close)
+        if value is None or value <= 0:
+            continue
+        rows.append((int(stamp), value))
+    rows.sort(key=lambda row: row[0])
+    return rows
+
+
+def performance_from_history(rows):
+    """نسبة التغير في أسبوع/شهر/3 شهور/سنة من الإغلاقات. الناقص يبقى None."""
+    result = {key: None for key, _ in PERF_WINDOWS}
+    if len(rows) < 2:
+        return result
+
+    last_ts, last_close = rows[-1]
+    for key, days in PERF_WINDOWS:
+        target = last_ts - days * 86400
+        if target < rows[0][0]:
+            continue  # مفيش تاريخ كفاية للسهم ده
+        base = None
+        for stamp, close in rows:
+            if stamp <= target:
+                base = close
+            else:
+                break
+        if base is None or base <= 0:
+            continue
+        result[key] = round((last_close - base) / base * 100, 4)
+    return result
+
+
+def perf_text(value, digits=1):
+    """+2.3 أو -4.1 أو «غير متاح»."""
+    if value is None:
+        return NOT_AVAILABLE
+    sign = "+" if value > 0 else ""
+    return f"{sign}{value:,.{digits}f}"
+
+
+FINANCIAL_TYPES = (
+    "annualNetIncome",
+    "annualTotalRevenue",
+    "annualDilutedEPS",
+    "annualBasicEPS",
+    "annualDividendPerShare",
+)
+
+
+def annual_financials(symbol, limit=5, notes=None):
+    """آخر ٥ سنوات مالية: صافي الربح، الإيرادات، EPS، التوزيعات.
+
+    بيرجّع لستة من الأحدث للأقدم: [{"year","net_income","revenue","eps","dividend"}].
+    """
+    url = (
+        "https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/"
+        f"timeseries/{urllib.parse.quote(symbol)}?symbol={urllib.parse.quote(symbol)}"
+        f"&type={','.join(FINANCIAL_TYPES)}&period1=1262304000&period2=2000000000"
+    )
+    try:
+        payload = get_json(url)
+        results = (payload.get("timeseries") or {}).get("result") or []
+    except Exception as exc:
+        if notes is not None:
+            notes.append(f"القوائم السنوية فشلت ({type(exc).__name__})")
+        return []
+
+    by_year = {}
+    for result in results:
+        kinds = (result.get("meta") or {}).get("type") or []
+        for kind in FINANCIAL_TYPES:
+            if kind not in kinds:
+                continue
+            for row in result.get(kind) or []:
+                date = row.get("asOfDate") or ""
+                value = num((row.get("reportedValue") or {}).get("raw"))
+                if not date or value is None:
+                    continue
+                by_year.setdefault(date[:4], {})[kind] = value
+
+    rows = []
+    for year in sorted(by_year, reverse=True)[:limit]:
+        data = by_year[year]
+        rows.append(
+            {
+                "year": year,
+                "net_income": data.get("annualNetIncome"),
+                "revenue": data.get("annualTotalRevenue"),
+                "eps": first_num(
+                    data.get("annualDilutedEPS"), data.get("annualBasicEPS")
+                ),
+                "dividend": data.get("annualDividendPerShare"),
+            }
+        )
+    return rows
+
+
+def annual_income_history(symbol, notes=None):
+    """الإيرادات وEPS لكل سنة من quoteSummary (incomeStatementHistory).
+
+    بيرجّع {year: {"revenue","eps","net_income"}}. فاضي لو مش متاح.
+    """
+    try:
+        opener, crumb = yahoo_session()
+        module = quote_summary_module(symbol, opener, crumb, "incomeStatementHistory")
+    except Exception as exc:
+        if notes is not None:
+            notes.append(f"incomeStatementHistory فشل ({type(exc).__name__})")
+        return {}
+
+    statements = module.get("incomeStatementHistory") or []
+    out = {}
+    for statement in statements:
+        end_date = (statement.get("endDate") or {}).get("fmt") or ""
+        if not end_date:
+            continue
+        year = end_date[:4]
+        out[year] = {
+            "revenue": num((statement.get("totalRevenue") or {}).get("raw")),
+            "eps": first_num(
+                (statement.get("dilutedEPS") or {}).get("raw"),
+                (statement.get("basicEPS") or {}).get("raw"),
+            ),
+            "net_income": num((statement.get("netIncome") or {}).get("raw")),
+        }
+    return out
+
+
+def annual_dividends(symbol, years=6, notes=None):
+    """التوزيعات للسهم مجمّعة بالسنة من أحداث التوزيع في endpoint الشارت."""
+    url = (
+        "https://query1.finance.yahoo.com/v8/finance/chart/"
+        f"{urllib.parse.quote(symbol)}?range={years}y&interval=1mo&events=div"
+    )
+    try:
+        payload = get_json(url)
+        events = (
+            (payload["chart"]["result"][0].get("events") or {}).get("dividends") or {}
+        )
+    except Exception as exc:
+        if notes is not None:
+            notes.append(f"أحداث التوزيع فشلت ({type(exc).__name__})")
+        return {}
+
+    totals = {}
+    for event in events.values():
+        amount = num(event.get("amount"))
+        stamp = event.get("date")
+        if amount is None or not stamp:
+            continue
+        year = datetime.datetime.utcfromtimestamp(int(stamp)).strftime("%Y")
+        totals[year] = round(totals.get(year, 0.0) + amount, 6)
+    return totals
+
+
+def check_filters(record, filters):
+    """أسباب الرفض. لستة فاضية معناها السهم عدّى كل الشروط."""
+    reasons = []
+    price = record["price"]
+
+    def need(label, value):
+        if value is None:
+            reasons.append(f"{label} غير متاح")
+            return False
+        return True
+
+    if filters.get("max_pe") is not None and need("P/E", record["pe_ttm"]):
+        if record["pe_ttm"] > filters["max_pe"]:
+            reasons.append(f"P/E {record['pe_ttm']:.2f} > {filters['max_pe']:g}")
+
+    if filters.get("min_pe") is not None and need("P/E", record["pe_ttm"]):
+        if record["pe_ttm"] < filters["min_pe"]:
+            reasons.append(f"P/E {record['pe_ttm']:.2f} < {filters['min_pe']:g}")
+
+    if filters.get("min_div_yield") is not None and need(
+        "عائد التوزيعات", record["dividend_yield"]
+    ):
+        if record["dividend_yield"] < filters["min_div_yield"]:
+            reasons.append(
+                f"عائد التوزيعات {record['dividend_yield']:.2f}%"
+                f" < {filters['min_div_yield']:g}%"
+            )
+
+    if filters.get("max_div_yield") is not None and need(
+        "عائد التوزيعات", record["dividend_yield"]
+    ):
+        if record["dividend_yield"] > filters["max_div_yield"]:
+            reasons.append(
+                f"عائد التوزيعات {record['dividend_yield']:.2f}%"
+                f" > {filters['max_div_yield']:g}%"
+            )
+
+    if filters.get("min_earnings_yield") is not None and need(
+        "عائد الأرباح", record["earnings_yield"]
+    ):
+        if record["earnings_yield"] < filters["min_earnings_yield"]:
+            reasons.append(
+                f"عائد الأرباح {record['earnings_yield']:.2f}%"
+                f" < {filters['min_earnings_yield']:g}%"
+            )
+
+    if filters.get("min_market_cap") is not None and need(
+        "القيمة السوقية", record["market_cap"]
+    ):
+        if record["market_cap"] < filters["min_market_cap"]:
+            reasons.append(
+                f"القيمة السوقية {human(record['market_cap'])}"
+                f" < {human(filters['min_market_cap'])}"
+            )
+
+    if filters.get("min_price") is not None and need("السعر", price):
+        if price < filters["min_price"]:
+            reasons.append(f"السعر {price:.2f} < {filters['min_price']:g}")
+
+    if filters.get("max_price") is not None and need("السعر", price):
+        if price > filters["max_price"]:
+            reasons.append(f"السعر {price:.2f} > {filters['max_price']:g}")
+
+    return reasons
+
+
+def sort_value(record, key):
+    return {
+        "symbol": record["symbol"],
+        "price": record["price"],
+        "change": record["change_pct"],
+        "pe": record["pe_ttm"],
+        "div-yield": record["dividend_yield"],
+        "earnings-yield": record["earnings_yield"],
+        "market-cap": record["market_cap"],
+        "perf-1w": record.get("perf_1w"),
+        "perf-1m": record.get("perf_1m"),
+        "perf-3m": record.get("perf_3m"),
+        "perf-1y": record.get("perf_1y"),
+    }.get(key)
+
+
+def sort_records(records, key):
+    """يرتّب: القيم الناقصة آخر الحاجة دايمًا."""
+    if key == "symbol":
+        return sorted(records, key=lambda r: r["symbol"])
+    with_value = [r for r in records if sort_value(r, key) is not None]
+    without_value = [r for r in records if sort_value(r, key) is None]
+    with_value.sort(key=lambda r: sort_value(r, key), reverse=True)
+    return with_value + without_value
+
+
+def short_name(record, limit=30):
+    name = record.get("name_en") or record.get("name") or record.get("name_ar") or ""
+    if len(name) > limit:
+        name = name[: limit - 1] + "…"
+    return name
+
+
+def print_screener(records, sort_key, skipped):
+    passed = [r for r in records if not r["reasons"]]
+    failed = [r for r in records if r["reasons"]]
+
+    headers = (
+        "SYMBOL",
+        "COMPANY",
+        "PRICE",
+        "CHG%",
+        "1W%",
+        "1M%",
+        "3M%",
+        "1Y%",
+        "P/E",
+        "DIV%",
+        "EARN%",
+        "MKT CAP",
+        "OK",
+    )
+    rows = []
+    for record in records:
+        change = record["change_pct"]
+        rows.append(
+            (
+                record["symbol"],
+                short_name(record),
+                fmt(record["price"], 2),
+                signed(change, 2) if change is not None else NOT_AVAILABLE,
+                perf_text(record.get("perf_1w")),
+                perf_text(record.get("perf_1m")),
+                perf_text(record.get("perf_3m")),
+                perf_text(record.get("perf_1y")),
+                fmt(record["pe_ttm"], 2),
+                fmt(record["dividend_yield"], 2),
+                fmt(record["earnings_yield"], 2),
+                human(record["market_cap"]),
+                "✅" if not record["reasons"] else "❌",
+            )
+        )
+
+    widths = []
+    for index, header in enumerate(headers):
+        longest = max([len(header)] + [len(row[index]) for row in rows]) if rows else len(header)
+        widths.append(longest)
+
+    def line(values):
+        return "  ".join(
+            value.ljust(widths[index]) for index, value in enumerate(values)
+        ).rstrip()
+
+    separator = "=" * len(line(headers))
+    print()
+    print(separator)
+    print(line(headers))
+    print(separator)
+    for row in rows:
+        print(line(row))
+    print(separator)
+    print(f"  عدّى الشروط: {len(passed)} من {len(records)}")
+    if passed:
+        print("  " + " · ".join(r["symbol"] for r in passed))
+        print()
+        print("  آخر ٥ سنوات مالية (صافي الربح):")
+        for record in passed:
+            years = record.get("financials") or []
+            if not years:
+                print(f"    {record['symbol']:<10} غير متاح")
+                continue
+            parts = []
+            for item in years:
+                value = (
+                    human(item["net_income"])
+                    if item["net_income"] is not None
+                    else NOT_AVAILABLE
+                )
+                parts.append(f"{item['year']}: {value}")
+            print(f"    {record['symbol']:<10} " + " · ".join(parts))
+    if failed:
+        print()
+        print("  اللي ما عدّاش:")
+        for record in failed:
+            print(f"    {record['symbol']:<10} ❌ {'، '.join(record['reasons'])}")
+    if skipped:
+        print()
+        print("  رموز اتخطّت (مفيش بيانات):")
+        for symbol, why in skipped:
+            print(f"    {symbol:<10} {why}")
+    print()
+    print(f"  الترتيب: {SORT_KEYS.get(sort_key, sort_key)} (الأعلى الأول)")
+    print("  المصدر: Yahoo Finance — الأرقام ممكن تكون متأخرة أو مش محدّثة.")
+    print()
+
+
+HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>فلتر السوق السعودي</title>
+<style>
+:root{--bg:#131722;--panel:#1e222d;--line:#2a2e39;--text:#d1d4dc;--muted:#787b86;--green:#26a69a;--red:#ef5350}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:"Segoe UI",Tahoma,Arial,sans-serif;font-size:13px}
+header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--line)}
+h1{font-size:15px;margin:0;font-weight:600;color:#fff}
+.meta{color:var(--muted);font-size:11px}
+.controls{display:flex;gap:10px;flex-wrap:wrap;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--muted)}
+input{background:#131722;border:1px solid var(--line);color:var(--text);border-radius:4px;padding:3px 6px;font-size:12px;width:88px;font-family:inherit}
+input.search{width:210px}
+input:focus{outline:1px solid #2962ff;border-color:#2962ff}
+label.chk{flex-direction:row;align-items:center;gap:5px;font-size:12px;color:var(--text);padding-top:12px;cursor:pointer}
+label.chk input{width:auto;margin:0}
+.passing{padding:8px 14px;border-bottom:1px solid var(--line);background:#161b26;font-size:12px}
+.passing b{color:#fff}
+.wrap{overflow:auto;max-height:calc(100vh - 190px)}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:3px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th{position:sticky;top:0;background:#1e222d;cursor:pointer;font-weight:600;font-size:11px;color:var(--muted);user-select:none;z-index:1}
+th:hover{color:var(--text)}
+th.sorted{color:#2962ff}
+tbody tr{height:26px}
+tbody tr:hover{background:#1e222d}
+tr.pinned{background:#1a1f2e}
+tr.pinned td:first-child{box-shadow:inset 2px 0 0 #f0b90b}
+.pin{cursor:pointer;user-select:none;text-align:center;width:28px;font-size:13px;opacity:.45}
+.pin:hover{opacity:1}
+.pin.on{opacity:1}
+.sym{font-weight:600;color:#fff}
+.name{color:var(--text)}
+.num{text-align:left}
+.pos{color:var(--green)}.neg{color:var(--red)}
+.ok{color:var(--green);text-align:center}
+.no{color:var(--red);text-align:center}
+.why{color:var(--muted);font-size:11px;white-space:normal;min-width:160px}
+footer{padding:8px 14px;color:var(--muted);font-size:11px;border-top:1px solid var(--line)}
+</style>
+</head>
+<body>
+<header>
+  <h1>فلتر السوق السعودي</h1>
+  <span class="meta" id="meta"></span>
+</header>
+<div class="controls">
+  <label>بحث (رمز أو اسم)<input class="search" id="q" placeholder="2222 أو أرامكو أو Aramco"></label>
+  <label>أقصى P/E<input id="maxPe" type="number" step="0.1"></label>
+  <label>أقل عائد توزيعات %<input id="minDiv" type="number" step="0.1"></label>
+  <label>أقل عائد أرباح %<input id="minEarn" type="number" step="0.1"></label>
+  <label>أقل قيمة سوقية (مليار)<input id="minCap" type="number" step="1"></label>
+  <label>أقل سعر<input id="minPrice" type="number" step="0.01"></label>
+  <label>أعلى سعر<input id="maxPrice" type="number" step="0.01"></label>
+  <label class="chk"><input type="checkbox" id="onlyPass"> اعرض اللي عدّى بس</label>
+</div>
+<div class="passing" id="passing"></div>
+<div class="wrap">
+<table>
+<thead><tr>
+  <th data-key="pin" title="تثبيت">📌</th>
+  <th data-key="symbol">الرمز</th>
+  <th data-key="name">الشركة</th>
+  <th data-key="price">السعر</th>
+  <th data-key="change_pct">التغير %</th>
+  <th data-key="perf_1w">أسبوع %</th>
+  <th data-key="perf_1m">شهر %</th>
+  <th data-key="perf_3m">3 شهور %</th>
+  <th data-key="perf_1y">سنة %</th>
+__YEAR_HEADERS__
+  <th data-key="pe">P/E</th>
+  <th data-key="div_yield">عائد التوزيعات %</th>
+  <th data-key="earn_yield">عائد الأرباح %</th>
+  <th data-key="mkt_cap">القيمة السوقية</th>
+  <th data-key="fair_pe">نطاق المكرر</th>
+  <th data-key="fair_div">نطاق التوزيعات</th>
+  <th data-key="result">النتيجة</th>
+  <th data-key="why">السبب</th>
+</tr></thead>
+<tbody id="rows"></tbody>
+</table>
+</div>
+<footer id="foot"></footer>
+<script>
+const DATA = __DATA__;
+const DEFAULTS = __DEFAULTS__;
+const META = __META__;
+const PIN_KEY = "__PIN_KEY__";
+const YEARS = __YEARS__;
+
+let pins = new Set();
+try { pins = new Set(JSON.parse(localStorage.getItem(PIN_KEY) || "[]")); } catch (e) { pins = new Set(); }
+let sortKey = "div_yield";
+let sortDir = -1;
+
+const nf = (v, d) => (v === null || v === undefined || isNaN(v)) ? "—"
+  : Number(v).toLocaleString("en-US", {minimumFractionDigits: d, maximumFractionDigits: d});
+const capText = v => (v === null || v === undefined) ? "—"
+  : (v >= 1e12 ? (v / 1e12).toFixed(2) + "T" : v >= 1e9 ? (v / 1e9).toFixed(2) + "B" : (v / 1e6).toFixed(0) + "M");
+const rangeText = (lo, hi) => (lo === null || hi === null) ? "—" : nf(lo, 2) + " - " + nf(hi, 2);
+
+function val(id) {
+  const el = document.getElementById(id);
+  const v = parseFloat(el.value);
+  return isNaN(v) ? null : v;
+}
+
+function currentFilters() {
+  return {
+    q: document.getElementById("q").value.trim().toLowerCase(),
+    maxPe: val("maxPe"),
+    minDiv: val("minDiv"),
+    minEarn: val("minEarn"),
+    minCap: val("minCap"),
+    minPrice: val("minPrice"),
+    maxPrice: val("maxPrice"),
+    onlyPass: document.getElementById("onlyPass").checked
+  };
+}
+
+function evaluate(r, f) {
+  const why = [];
+  if (f.maxPe !== null) {
+    if (r.pe === null) why.push("P/E غير متاح");
+    else if (r.pe > f.maxPe) why.push("P/E " + nf(r.pe, 2) + " > " + f.maxPe);
+  }
+  if (f.minDiv !== null) {
+    if (r.div_yield === null) why.push("عائد التوزيعات غير متاح");
+    else if (r.div_yield < f.minDiv) why.push("عائد التوزيعات " + nf(r.div_yield, 2) + "% < " + f.minDiv + "%");
+  }
+  if (f.minEarn !== null) {
+    if (r.earn_yield === null) why.push("عائد الأرباح غير متاح");
+    else if (r.earn_yield < f.minEarn) why.push("عائد الأرباح " + nf(r.earn_yield, 2) + "% < " + f.minEarn + "%");
+  }
+  if (f.minCap !== null) {
+    if (r.mkt_cap === null) why.push("القيمة السوقية غير متاحة");
+    else if (r.mkt_cap < f.minCap * 1e9) why.push("القيمة السوقية " + capText(r.mkt_cap) + " < " + f.minCap + "B");
+  }
+  if (f.minPrice !== null) {
+    if (r.price === null) why.push("السعر غير متاح");
+    else if (r.price < f.minPrice) why.push("السعر " + nf(r.price, 2) + " < " + f.minPrice);
+  }
+  if (f.maxPrice !== null) {
+    if (r.price === null) why.push("السعر غير متاح");
+    else if (r.price > f.maxPrice) why.push("السعر " + nf(r.price, 2) + " > " + f.maxPrice);
+  }
+  return why;
+}
+
+function matches(r, q) {
+  if (!q) return true;
+  return (r.symbol + " " + (r.name_ar || "") + " " + (r.name_en || "")).toLowerCase().indexOf(q) !== -1;
+}
+
+function field(r, key) {
+  switch (key) {
+    case "symbol": return r.symbol;
+    case "name": return r.name_ar || r.name_en || "";
+    case "price": return r.price;
+    case "change_pct": return r.change_pct;
+    case "perf_1w": return r.perf_1w;
+    case "perf_1m": return r.perf_1m;
+    case "perf_3m": return r.perf_3m;
+    case "perf_1y": return r.perf_1y;
+    case "year-head": return null;
+    case "pe": return r.pe;
+    case "div_yield": return r.div_yield;
+    case "earn_yield": return r.earn_yield;
+    case "mkt_cap": return r.mkt_cap;
+    case "fair_pe": return r.fair_pe_low;
+    case "fair_div": return r.fair_div_low;
+    case "result": return r.passed ? 0 : 1;
+    default:
+      if (key.charAt(0) === "y" && key.length === 5) {
+        const f = r.fin && r.fin[key.slice(1)];
+        return f ? f.ni : null;
+      }
+      return null;
+  }
+}
+
+function compare(a, b) {
+  const pa = pins.has(a.r.symbol) ? 1 : 0;
+  const pb = pins.has(b.r.symbol) ? 1 : 0;
+  if (pa !== pb) return pb - pa;
+  const av = field(a.r, sortKey);
+  const bv = field(b.r, sortKey);
+  if (av === null && bv === null) return 0;
+  if (av === null) return 1;
+  if (bv === null) return -1;
+  if (typeof av === "string") return av.localeCompare(bv, "ar") * sortDir;
+  return (av - bv) * sortDir;
+}
+
+function compact(v) {
+  if (v === null || v === undefined) return "—";
+  const a = Math.abs(v);
+  if (a >= 1e9) return (v / 1e9).toFixed(1) + "B";
+  if (a >= 1e6) return (v / 1e6).toFixed(0) + "M";
+  return nf(v, 0);
+}
+
+function yearCell(r, year) {
+  const f = r.fin && r.fin[year];
+  if (!f || f.ni === null || f.ni === undefined) return '<td class="num">—</td>';
+  const cls = f.ni >= 0 ? "pos" : "neg";
+  const tip = "إيرادات: " + compact(f.rev) + " | EPS: " + (f.eps === null ? "غير متاح" : nf(f.eps, 2)) +
+              " | توزيعات/سهم: " + (f.div === null ? "غير متاح" : nf(f.div, 2));
+  return '<td class="num ' + cls + '" title="' + tip + '">' + compact(f.ni) + "</td>";
+}
+
+function perfCell(v) {
+  if (v === null || v === undefined) return '<td class="num">—</td>';
+  const cls = v >= 0 ? "pos" : "neg";
+  return '<td class="num ' + cls + '">' + (v > 0 ? "+" : "") + nf(v, 1) + "</td>";
+}
+
+function rowHtml(r, why) {
+  const pinned = pins.has(r.symbol);
+  const changeClass = r.change_pct === null ? "" : (r.change_pct >= 0 ? "pos" : "neg");
+  const cells = [
+    '<td class="pin' + (pinned ? " on" : "") + '" data-pin="' + r.symbol + '">' + (pinned ? "📌" : "☆") + "</td>",
+    '<td class="sym">' + r.symbol.replace(".SR", "") + "</td>",
+    '<td class="name">' + (r.name_ar || r.name_en || "") + "</td>",
+    '<td class="num">' + nf(r.price, 2) + "</td>",
+    '<td class="num ' + changeClass + '">' + (r.change_pct === null ? "—" : (r.change_pct > 0 ? "+" : "") + nf(r.change_pct, 2)) + "</td>",
+    perfCell(r.perf_1w),
+    perfCell(r.perf_1m),
+    perfCell(r.perf_3m),
+    perfCell(r.perf_1y),
+    ...YEARS.map(y => yearCell(r, y)),
+    '<td class="num">' + nf(r.pe, 2) + "</td>",
+    '<td class="num">' + nf(r.div_yield, 2) + "</td>",
+    '<td class="num">' + nf(r.earn_yield, 2) + "</td>",
+    '<td class="num">' + capText(r.mkt_cap) + "</td>",
+    '<td class="num">' + rangeText(r.fair_pe_low, r.fair_pe_high) + "</td>",
+    '<td class="num">' + rangeText(r.fair_div_low, r.fair_div_high) + "</td>",
+    '<td class="' + (r.passed ? "ok" : "no") + '">' + (r.passed ? "✅" : "❌") + "</td>",
+    '<td class="why">' + (why.length ? why.join("، ") : "") + "</td>"
+  ];
+  return '<tr class="' + (pinned ? "pinned" : "") + '">' + cells.join("") + "</tr>";
+}
+
+function render() {
+  const f = currentFilters();
+  const all = DATA.filter(r => matches(r, f.q)).map(r => ({r: r, why: evaluate(r, f)}));
+  const rows = f.onlyPass ? all.filter(x => x.why.length === 0) : all;
+  rows.sort(compare);
+  document.getElementById("rows").innerHTML = rows.map(x => rowHtml(x.r, x.why)).join("");
+  const passed = rows.filter(x => x.why.length === 0);
+  document.getElementById("passing").innerHTML = all.length
+    ? "عدّى الشروط: <b>" + passed.length + "</b> من " + all.length +
+      (passed.length ? " — " + passed.map(x => x.r.symbol.replace(".SR", "")).join(" · ") : "")
+    : "مفيش صفوف مطابقة للبحث";
+  document.getElementById("foot").textContent =
+    META + " · المثبت " + pins.size + " · الترتيب: " + sortKey + (sortDir < 0 ? " (الأعلى)" : " (الأقل)") +
+    " · ده تقدير وتجميع بيانات، مش نصيحة استثمارية.";
+  document.querySelectorAll("th[data-key]").forEach(th => {
+    th.classList.toggle("sorted", th.dataset.key === sortKey);
+  });
+}
+
+document.getElementById("rows").addEventListener("click", event => {
+  const cell = event.target.closest("[data-pin]");
+  if (!cell) return;
+  const symbol = cell.getAttribute("data-pin");
+  if (pins.has(symbol)) pins.delete(symbol); else pins.add(symbol);
+  try { localStorage.setItem(PIN_KEY, JSON.stringify(Array.from(pins))); } catch (e) {}
+  render();
+});
+
+document.querySelectorAll("th[data-key]").forEach(th => {
+  th.addEventListener("click", () => {
+    const key = th.dataset.key;
+    if (key === "pin") return;
+    if (sortKey === key) sortDir = -sortDir;
+    else { sortKey = key; sortDir = (key === "symbol" || key === "name") ? 1 : -1; }
+    render();
+  });
+});
+
+["q", "maxPe", "minDiv", "minEarn", "minCap", "minPrice", "maxPrice"].forEach(id => {
+  document.getElementById(id).addEventListener("input", render);
+});
+document.getElementById("onlyPass").addEventListener("change", render);
+
+function setDefault(id, value) {
+  if (value !== null && value !== undefined) document.getElementById(id).value = value;
+}
+setDefault("maxPe", DEFAULTS.max_pe);
+setDefault("minDiv", DEFAULTS.min_div);
+setDefault("minEarn", DEFAULTS.min_earn);
+setDefault("minCap", DEFAULTS.min_cap);
+setDefault("minPrice", DEFAULTS.min_price);
+setDefault("maxPrice", DEFAULTS.max_price);
+
+document.getElementById("meta").textContent = META;
+render();
+</script>
+</body>
+</html>
+"""
+
+
+def build_html(records, filters, sort_key, generated_at):
+    """صفحة HTML واحدة (RTL، ملف واحد، من غير سيرفر ولا مكتبات خارجية)."""
+    payload = []
+    for record in records:
+        payload.append(
+            {
+                "symbol": record["symbol"],
+                "name_ar": record.get("name_ar") or "",
+                "name_en": record.get("name_en") or record.get("name") or "",
+                "price": record["price"],
+                "change": record["change"],
+                "change_pct": record["change_pct"],
+                "pe": record["pe_ttm"],
+                "div_yield": record["dividend_yield"],
+                "earn_yield": record["earnings_yield"],
+                "mkt_cap": record["market_cap"],
+                "perf_1w": record.get("perf_1w"),
+                "perf_1m": record.get("perf_1m"),
+                "perf_3m": record.get("perf_3m"),
+                "perf_1y": record.get("perf_1y"),
+                "fin": {
+                    item["year"]: {
+                        "ni": item["net_income"],
+                        "rev": item["revenue"],
+                        "eps": item["eps"],
+                        "div": item["dividend"],
+                    }
+                    for item in (record.get("financials") or [])
+                },
+                "fair_pe_low": record["fair_pe_low"],
+                "fair_pe_high": record["fair_pe_high"],
+                "fair_div_low": record["fair_div_low"],
+                "fair_div_high": record["fair_div_high"],
+                "passed": not record["reasons"],
+            }
+        )
+
+    defaults = {
+        "max_pe": filters.get("max_pe"),
+        "min_div": filters.get("min_div_yield"),
+        "min_earn": filters.get("min_earnings_yield"),
+        "min_cap": None
+        if filters.get("min_market_cap") is None
+        else round(filters["min_market_cap"] / 1e9, 4),
+        "min_price": filters.get("min_price"),
+        "max_price": filters.get("max_price"),
+    }
+    years = sorted(
+        {item["year"] for record in records for item in (record.get("financials") or [])},
+        reverse=True,
+    )[:5]
+
+    meta = (
+        f"بيانات Yahoo Finance — {generated_at} — {len(records)} سهم — "
+        f"السعر العادل تقدير من افتراضاتك"
+    )
+
+    return (
+        HTML_TEMPLATE.replace("__DATA__", json.dumps(payload, ensure_ascii=False))
+        .replace("__DEFAULTS__", json.dumps(defaults, ensure_ascii=False))
+        .replace("__META__", json.dumps(meta, ensure_ascii=False))
+        .replace("__PIN_KEY__", PIN_STORAGE_KEY)
+        .replace("__YEAR_HEADERS__", "".join(
+            f'\n  <th data-key="y{year}">{year}</th>' for year in years
+        ))
+        .replace("__YEARS__", json.dumps(years))
+    )
+
+
+def write_html(records, filters, sort_key, path):
+    generated_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    html = build_html(records, filters, sort_key, generated_at)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(html)
+    print(f"الصفحة اتحفظت في: {path}")
+
+
+def to_screener_csv_row(record):
+    return {
+        "symbol": record["symbol"],
+        "name_ar": record.get("name_ar") or "",
+        "name_en": record.get("name_en") or record.get("name") or "",
+        "price": record["price"] if record["price"] is not None else "",
+        "change": record["change"] if record["change"] is not None else "",
+        "change_pct": record["change_pct"] if record["change_pct"] is not None else "",
+        "eps_ttm": record["eps_ttm"] if record["eps_ttm"] is not None else "",
+        "earnings_yield_pct": record["earnings_yield"]
+        if record["earnings_yield"] is not None
+        else "",
+        "dividend_annual": record["dividend_rate"]
+        if record["dividend_rate"] is not None
+        else "",
+        "dividend_yield_pct": record["dividend_yield"]
+        if record["dividend_yield"] is not None
+        else "",
+        "pe_ttm": record["pe_ttm"] if record["pe_ttm"] is not None else "",
+        "market_cap": record["market_cap"] if record["market_cap"] is not None else "",
+        "fair_pe_low": record["fair_pe_low"] if record["fair_pe_low"] is not None else "",
+        "fair_pe_high": record["fair_pe_high"]
+        if record["fair_pe_high"] is not None
+        else "",
+        "fair_div_low": record["fair_div_low"]
+        if record["fair_div_low"] is not None
+        else "",
+        "fair_div_high": record["fair_div_high"]
+        if record["fair_div_high"] is not None
+        else "",
+        "net_income": record["net_income"] if record["net_income"] is not None else "",
+        "net_income_period": record["net_income_period"] or "",
+        "perf_1w_pct": record.get("perf_1w") if record.get("perf_1w") is not None else "",
+        "perf_1m_pct": record.get("perf_1m") if record.get("perf_1m") is not None else "",
+        "perf_3m_pct": record.get("perf_3m") if record.get("perf_3m") is not None else "",
+        "perf_1y_pct": record.get("perf_1y") if record.get("perf_1y") is not None else "",
+        "passed": "نعم" if not record["reasons"] else "لا",
+        "reason": "، ".join(record["reasons"]),
+    }
+
+
+def write_financials_csv(records, path):
+    """صف لكل سنة: الرمز، السنة، صافي الربح، الإيرادات، EPS، التوزيعات."""
+    rows = []
+    for record in records:
+        for item in record.get("financials") or []:
+            rows.append(
+                {
+                    "symbol": record["symbol"],
+                    "name_ar": record.get("name_ar") or "",
+                    "name_en": record.get("name_en") or "",
+                    "year": item["year"],
+                    "net_income": ""
+                    if item["net_income"] is None
+                    else item["net_income"],
+                    "revenue": "" if item["revenue"] is None else item["revenue"],
+                    "eps": "" if item["eps"] is None else item["eps"],
+                    "dividend_per_share": ""
+                    if item["dividend"] is None
+                    else item["dividend"],
+                }
+            )
+    if not rows:
+        return None
+    with open(path, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"ملف القوائم السنوية اتحفظ في: {path}")
+    return path
+
+
+def write_screener_csv(records, path):
+    rows = [to_screener_csv_row(r) for r in records]
+    with open(path, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"الـCSV اتحفظ في: {path}")
+
+
+def run_screener(args, parser):
+    filters = {
+        "max_pe": args.max_pe,
+        "min_pe": args.min_pe,
+        "min_div_yield": args.min_div_yield,
+        "max_div_yield": args.max_div_yield,
+        "min_earnings_yield": args.min_earnings_yield,
+        "min_market_cap": parse_size(args.min_market_cap),
+        "min_price": args.min_price,
+        "max_price": args.max_price,
+    }
+    if args.min_market_cap is not None and filters["min_market_cap"] is None:
+        parser.error(f"--min-market-cap مش رقم مفهوم: {args.min_market_cap}")
+
+    if args.symbols_file:
+        source = args.symbols_file
+    else:
+        source = args.data_file or default_data_path()
+    if not os.path.exists(source):
+        parser.error(f"ملف الرموز مش موجود: {source}")
+
+    pairs = load_symbols(source)
+    if not pairs:
+        parser.error(f"ملف الرموز فاضي: {source}")
+
+    pe_range = (args.pe_min, args.pe_max)
+    yield_range = (args.yield_min, args.yield_max)
+
+    print(f"  بجيب بيانات {len(pairs)} سهم من {source} ...")
+    records, skipped = [], []
+    for symbol, name_ar, name_en in pairs:
+        try:
+            record = build_record(
+                symbol, verbose=args.verbose, pe_range=pe_range, yield_range=yield_range
+            )
+        except Exception as exc:  # سهم واحد ما يكسرش التشغيل كله
+            skipped.append((symbol, f"فشل ({type(exc).__name__})"))
+            continue
+        if record["price"] is None and record["eps_ttm"] is None:
+            skipped.append((symbol, "مفيش بيانات من Yahoo"))
+            continue
+        record["name_ar"] = name_ar
+        record["name_en"] = name_en or record.get("name") or ""
+        try:
+            record.update(performance_from_history(price_history(symbol)))
+        except Exception:  # التاريخ ما يكسرش التشغيل
+            record.update({key: None for key, _ in PERF_WINDOWS})
+        try:
+            record["financials"] = annual_financials(symbol)
+        except Exception:
+            record["financials"] = []
+        if record["financials"]:
+            try:
+                income = annual_income_history(symbol)
+            except Exception:
+                income = {}
+            try:
+                dividends = annual_dividends(symbol)
+            except Exception:
+                dividends = {}
+            for item in record["financials"]:
+                year = item["year"]
+                extra = income.get(year) or {}
+                if item["revenue"] is None:
+                    item["revenue"] = extra.get("revenue")
+                if item["eps"] is None:
+                    item["eps"] = extra.get("eps")
+                if item["dividend"] is None:
+                    item["dividend"] = dividends.get(year)
+        record["reasons"] = check_filters(record, filters)
+        records.append(record)
+
+    if not records:
+        print("مفيش ولا سهم رجع بيانات. يمكن الرموز غلط أو الاتصال بالانترنت واقف.")
+        return 1
+
+    records = sort_records(records, args.sort)
+    print_screener(records, args.sort, skipped)
+
+    if args.csv:
+        write_screener_csv(records, args.csv)
+        base = args.csv
+        for suffix in (".csv", ".CSV"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+        write_financials_csv(records, args.financials_csv or base + "_financials.csv")
+    elif args.financials_csv:
+        write_financials_csv(records, args.financials_csv)
+    if args.html:
+        write_html(records, filters, args.sort, args.html)
+    if args.json:
+        print(json.dumps(records, ensure_ascii=False, indent=2, default=str))
+
+    passed = [r for r in records if not r["reasons"]]
+    return 0 if passed else 2
 
 
 # --------------------------------------------------------------------------
@@ -677,6 +1726,44 @@ def main(argv=None):
         default=DEFAULT_YIELD_RANGE[1],
         help=f"أعلى عائد توزيعات مطلوب %% (الافتراضي {DEFAULT_YIELD_RANGE[1]:g})",
     )
+    parser.add_argument(
+        "--screen",
+        action="store_true",
+        help="فلتر مالي: تقييم لستة أسهم بشروط وتعلّم على اللي عدّى",
+    )
+    parser.add_argument(
+        "--symbols-file",
+        metavar="PATH",
+        help="ملف رموز للفلتر (CSV بعمود symbol أو سطر لكل رمز)",
+    )
+    parser.add_argument(
+        "--data-file",
+        metavar="PATH",
+        help=f"ملف الرموز الافتراضي (الافتراضي: {DEFAULT_DATA_FILE} جنب السكريبت)",
+    )
+    parser.add_argument("--html", metavar="PATH", help="حفظ صفحة HTML للفلتر")
+    parser.add_argument(
+        "--financials-csv",
+        metavar="PATH",
+        help="ملف القوائم السنوية (صف لكل سنة) — افتراضيًا جنب الـCSV بـ_financials",
+    )
+    parser.add_argument(
+        "--sort",
+        choices=sorted(SORT_KEYS),
+        default="div-yield",
+        help="ترتيب الأسهم اللي عدّت (الافتراضي: عائد التوزيعات)",
+    )
+    parser.add_argument("--max-pe", type=float, help="أقصى مكرر ربحية")
+    parser.add_argument("--min-pe", type=float, help="أقل مكرر ربحية")
+    parser.add_argument("--min-div-yield", type=float, help="أقل عائد توزيعات %%")
+    parser.add_argument("--max-div-yield", type=float, help="أعلى عائد توزيعات %%")
+    parser.add_argument("--min-earnings-yield", type=float, help="أقل عائد أرباح %%")
+    parser.add_argument(
+        "--min-market-cap",
+        help="أقل قيمة سوقية، زي 5000000000 أو 5b أو 1.5t",
+    )
+    parser.add_argument("--min-price", type=float, help="أقل سعر")
+    parser.add_argument("--max-price", type=float, help="أعلى سعر")
     args = parser.parse_args(argv)
 
     if args.pe_min <= 0 or args.pe_max <= 0 or args.pe_min > args.pe_max:
@@ -686,6 +1773,27 @@ def main(argv=None):
 
     pe_range = (args.pe_min, args.pe_max)
     yield_range = (args.yield_min, args.yield_max)
+
+    screener_mode = bool(
+        args.screen
+        or args.html
+        or args.symbols_file
+        or any(
+            value is not None
+            for value in (
+                args.max_pe,
+                args.min_pe,
+                args.min_div_yield,
+                args.max_div_yield,
+                args.min_earnings_yield,
+                args.min_market_cap,
+                args.min_price,
+                args.max_price,
+            )
+        )
+    )
+    if screener_mode:
+        return run_screener(args, parser)
 
     symbols = args.symbols or [DEFAULT_SYMBOL]
     records = [
