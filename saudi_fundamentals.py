@@ -933,7 +933,7 @@ def annual_dividends(symbol, years=6, notes=None):
 
 
 def check_filters(record, filters):
-    """أسباب الرفض. لستة فاضية معناها السهم عدّى كل الشروط."""
+    """أسباب الرفض المختصرة. لستة فاضية معناها السهم جاهز للتحليل الفني."""
     reasons = []
     price = record["price"]
 
@@ -943,57 +943,57 @@ def check_filters(record, filters):
             return False
         return True
 
-    if filters.get("max_pe") is not None and need("P/E", record["pe_ttm"]):
+    if filters.get("max_pe") is not None and need("مكرر", record["pe_ttm"]):
         if record["pe_ttm"] > filters["max_pe"]:
-            reasons.append(f"P/E {record['pe_ttm']:.2f} > {filters['max_pe']:g}")
+            reasons.append(f"مكرر {record['pe_ttm']:.2f} أكبر من {filters['max_pe']:g}")
 
-    if filters.get("min_pe") is not None and need("P/E", record["pe_ttm"]):
+    if filters.get("min_pe") is not None and need("مكرر", record["pe_ttm"]):
         if record["pe_ttm"] < filters["min_pe"]:
-            reasons.append(f"P/E {record['pe_ttm']:.2f} < {filters['min_pe']:g}")
+            reasons.append(f"مكرر {record['pe_ttm']:.2f} أقل من {filters['min_pe']:g}")
 
     if filters.get("min_div_yield") is not None and need(
-        "عائد التوزيعات", record["dividend_yield"]
+        "عائد توزيعات", record["dividend_yield"]
     ):
         if record["dividend_yield"] < filters["min_div_yield"]:
             reasons.append(
-                f"عائد التوزيعات {record['dividend_yield']:.2f}%"
-                f" < {filters['min_div_yield']:g}%"
+                f"عائد توزيعات {record['dividend_yield']:.2f}%"
+                f" أقل من {filters['min_div_yield']:g}%"
             )
 
     if filters.get("max_div_yield") is not None and need(
-        "عائد التوزيعات", record["dividend_yield"]
+        "عائد توزيعات", record["dividend_yield"]
     ):
         if record["dividend_yield"] > filters["max_div_yield"]:
             reasons.append(
-                f"عائد التوزيعات {record['dividend_yield']:.2f}%"
-                f" > {filters['max_div_yield']:g}%"
+                f"عائد توزيعات {record['dividend_yield']:.2f}%"
+                f" أكبر من {filters['max_div_yield']:g}%"
             )
 
     if filters.get("min_earnings_yield") is not None and need(
-        "عائد الأرباح", record["earnings_yield"]
+        "عائد أرباح", record["earnings_yield"]
     ):
         if record["earnings_yield"] < filters["min_earnings_yield"]:
             reasons.append(
-                f"عائد الأرباح {record['earnings_yield']:.2f}%"
-                f" < {filters['min_earnings_yield']:g}%"
+                f"عائد أرباح {record['earnings_yield']:.2f}%"
+                f" أقل من {filters['min_earnings_yield']:g}%"
             )
 
     if filters.get("min_market_cap") is not None and need(
-        "القيمة السوقية", record["market_cap"]
+        "قيمة سوقية", record["market_cap"]
     ):
         if record["market_cap"] < filters["min_market_cap"]:
             reasons.append(
-                f"القيمة السوقية {human(record['market_cap'])}"
-                f" < {human(filters['min_market_cap'])}"
+                f"قيمة سوقية {human(record['market_cap'])}"
+                f" أقل من {human(filters['min_market_cap'])}"
             )
 
-    if filters.get("min_price") is not None and need("السعر", price):
+    if filters.get("min_price") is not None and need("سعر", price):
         if price < filters["min_price"]:
-            reasons.append(f"السعر {price:.2f} < {filters['min_price']:g}")
+            reasons.append(f"سعر {price:.2f} أقل من {filters['min_price']:g}")
 
-    if filters.get("max_price") is not None and need("السعر", price):
+    if filters.get("max_price") is not None and need("سعر", price):
         if price > filters["max_price"]:
-            reasons.append(f"السعر {price:.2f} > {filters['max_price']:g}")
+            reasons.append(f"سعر {price:.2f} أكبر من {filters['max_price']:g}")
 
     return reasons
 
@@ -1024,6 +1024,13 @@ def sort_records(records, key):
     return with_value + without_value
 
 
+def sort_ready_first(records):
+    """الجاهزين للتحليل الفني الأول، وبعدهم الباقي بنفس ترتيب --sort."""
+    ready = [r for r in records if not r["reasons"]]
+    not_ready = [r for r in records if r["reasons"]]
+    return ready + not_ready
+
+
 def short_name(record, limit=30):
     name = record.get("name_en") or record.get("name") or record.get("name_ar") or ""
     if len(name) > limit:
@@ -1048,7 +1055,7 @@ def print_screener(records, sort_key, skipped):
         "DIV%",
         "EARN%",
         "MKT CAP",
-        "OK",
+        "READY",
     )
     rows = []
     for record in records:
@@ -1089,7 +1096,7 @@ def print_screener(records, sort_key, skipped):
     for row in rows:
         print(line(row))
     print(separator)
-    print(f"  عدّى الشروط: {len(passed)} من {len(records)}")
+    print(f"  جاهز للفني: {len(passed)} من {len(records)}")
     if passed:
         print("  " + " · ".join(r["symbol"] for r in passed))
         print()
@@ -1119,7 +1126,10 @@ def print_screener(records, sort_key, skipped):
         for symbol, why in skipped:
             print(f"    {symbol:<10} {why}")
     print()
-    print(f"  الترتيب: {SORT_KEYS.get(sort_key, sort_key)} (الأعلى الأول)")
+    print(
+        f"  الترتيب: الجاهزين للفني الأول، وبعدهم "
+        f"{SORT_KEYS.get(sort_key, sort_key)} (الأعلى الأول)"
+    )
     print("  المصدر: Yahoo Finance — الأرقام ممكن تكون متأخرة أو مش محدّثة.")
     print()
 
@@ -1143,8 +1153,6 @@ label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--mute
 input{background:#131722;border:1px solid var(--line);color:var(--text);border-radius:4px;padding:3px 6px;font-size:12px;width:88px;font-family:inherit}
 input.search{width:210px}
 input:focus{outline:1px solid #2962ff;border-color:#2962ff}
-label.chk{flex-direction:row;align-items:center;gap:5px;font-size:12px;color:var(--text);padding-top:12px;cursor:pointer}
-label.chk input{width:auto;margin:0}
 .passing{padding:8px 14px;border-bottom:1px solid var(--line);background:#161b26;font-size:12px}
 .passing b{color:#fff}
 .wrap{overflow:auto;max-height:calc(100vh - 190px)}
@@ -1164,9 +1172,15 @@ tr.pinned td:first-child{box-shadow:inset 2px 0 0 #f0b90b}
 .name{color:var(--text)}
 .num{text-align:left}
 .pos{color:var(--green)}.neg{color:var(--red)}
-.ok{color:var(--green);text-align:center}
-.no{color:var(--red);text-align:center}
-.why{color:var(--muted);font-size:11px;white-space:normal;min-width:160px}
+.toggle{background:#131722;border:1px solid var(--line);color:var(--text);border-radius:4px;padding:5px 12px;font-size:12px;font-family:inherit;cursor:pointer;margin-top:11px;display:inline-flex;align-items:center;gap:6px}
+.toggle:hover{border-color:#2962ff;color:#fff}
+.toggle.on{background:rgba(38,166,154,.15);border-color:var(--green);color:var(--green);font-weight:600}
+td.tech{white-space:normal;min-width:200px;font-size:11px;vertical-align:middle}
+td.tech-ready{text-align:center}
+.badge{display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:50%;color:#fff;font-size:11px;font-weight:700;line-height:1;vertical-align:middle;flex:0 0 auto}
+.badge-ok{background:var(--green)}
+.badge-no{background:var(--red)}
+.tech-reason{color:#f28b82}
 footer{padding:8px 14px;color:var(--muted);font-size:11px;border-top:1px solid var(--line)}
 </style>
 </head>
@@ -1183,7 +1197,7 @@ footer{padding:8px 14px;color:var(--muted);font-size:11px;border-top:1px solid v
   <label>أقل قيمة سوقية (مليار)<input id="minCap" type="number" step="1"></label>
   <label>أقل سعر<input id="minPrice" type="number" step="0.01"></label>
   <label>أعلى سعر<input id="maxPrice" type="number" step="0.01"></label>
-  <label class="chk"><input type="checkbox" id="onlyPass"> اعرض اللي عدّى بس</label>
+  <button type="button" class="toggle" id="onlyReady" aria-pressed="false">اعرض الجاهزين للفني بس</button>
 </div>
 <div class="passing" id="passing"></div>
 <div class="wrap">
@@ -1192,6 +1206,7 @@ footer{padding:8px 14px;color:var(--muted);font-size:11px;border-top:1px solid v
   <th data-key="pin" title="تثبيت">📌</th>
   <th data-key="symbol">الرمز</th>
   <th data-key="name">الشركة</th>
+  <th data-key="tech">جاهز للفني</th>
   <th data-key="price">السعر</th>
   <th data-key="change_pct">التغير %</th>
   <th data-key="perf_1w">أسبوع %</th>
@@ -1205,8 +1220,6 @@ __YEAR_HEADERS__
   <th data-key="mkt_cap">القيمة السوقية</th>
   <th data-key="fair_pe">نطاق المكرر</th>
   <th data-key="fair_div">نطاق التوزيعات</th>
-  <th data-key="result">النتيجة</th>
-  <th data-key="why">السبب</th>
 </tr></thead>
 <tbody id="rows"></tbody>
 </table>
@@ -1221,8 +1234,8 @@ const YEARS = __YEARS__;
 
 let pins = new Set();
 try { pins = new Set(JSON.parse(localStorage.getItem(PIN_KEY) || "[]")); } catch (e) { pins = new Set(); }
-let sortKey = "div_yield";
-let sortDir = -1;
+let sortKey = "tech";
+let sortDir = 1;
 
 const nf = (v, d) => (v === null || v === undefined || isNaN(v)) ? "—"
   : Number(v).toLocaleString("en-US", {minimumFractionDigits: d, maximumFractionDigits: d});
@@ -1245,35 +1258,35 @@ function currentFilters() {
     minCap: val("minCap"),
     minPrice: val("minPrice"),
     maxPrice: val("maxPrice"),
-    onlyPass: document.getElementById("onlyPass").checked
+    onlyReady: document.getElementById("onlyReady").classList.contains("on")
   };
 }
 
 function evaluate(r, f) {
   const why = [];
   if (f.maxPe !== null) {
-    if (r.pe === null) why.push("P/E غير متاح");
-    else if (r.pe > f.maxPe) why.push("P/E " + nf(r.pe, 2) + " > " + f.maxPe);
+    if (r.pe === null) why.push("مكرر غير متاح");
+    else if (r.pe > f.maxPe) why.push("مكرر " + nf(r.pe, 2) + " أكبر من " + f.maxPe);
   }
   if (f.minDiv !== null) {
-    if (r.div_yield === null) why.push("عائد التوزيعات غير متاح");
-    else if (r.div_yield < f.minDiv) why.push("عائد التوزيعات " + nf(r.div_yield, 2) + "% < " + f.minDiv + "%");
+    if (r.div_yield === null) why.push("عائد توزيعات غير متاح");
+    else if (r.div_yield < f.minDiv) why.push("عائد توزيعات " + nf(r.div_yield, 2) + "% أقل من " + f.minDiv + "%");
   }
   if (f.minEarn !== null) {
-    if (r.earn_yield === null) why.push("عائد الأرباح غير متاح");
-    else if (r.earn_yield < f.minEarn) why.push("عائد الأرباح " + nf(r.earn_yield, 2) + "% < " + f.minEarn + "%");
+    if (r.earn_yield === null) why.push("عائد أرباح غير متاح");
+    else if (r.earn_yield < f.minEarn) why.push("عائد أرباح " + nf(r.earn_yield, 2) + "% أقل من " + f.minEarn + "%");
   }
   if (f.minCap !== null) {
-    if (r.mkt_cap === null) why.push("القيمة السوقية غير متاحة");
-    else if (r.mkt_cap < f.minCap * 1e9) why.push("القيمة السوقية " + capText(r.mkt_cap) + " < " + f.minCap + "B");
+    if (r.mkt_cap === null) why.push("قيمة سوقية غير متاحة");
+    else if (r.mkt_cap < f.minCap * 1e9) why.push("قيمة سوقية " + capText(r.mkt_cap) + " أقل من " + f.minCap + "B");
   }
   if (f.minPrice !== null) {
-    if (r.price === null) why.push("السعر غير متاح");
-    else if (r.price < f.minPrice) why.push("السعر " + nf(r.price, 2) + " < " + f.minPrice);
+    if (r.price === null) why.push("سعر غير متاح");
+    else if (r.price < f.minPrice) why.push("سعر " + nf(r.price, 2) + " أقل من " + f.minPrice);
   }
   if (f.maxPrice !== null) {
-    if (r.price === null) why.push("السعر غير متاح");
-    else if (r.price > f.maxPrice) why.push("السعر " + nf(r.price, 2) + " > " + f.maxPrice);
+    if (r.price === null) why.push("سعر غير متاح");
+    else if (r.price > f.maxPrice) why.push("سعر " + nf(r.price, 2) + " أكبر من " + f.maxPrice);
   }
   return why;
 }
@@ -1300,7 +1313,7 @@ function field(r, key) {
     case "mkt_cap": return r.mkt_cap;
     case "fair_pe": return r.fair_pe_low;
     case "fair_div": return r.fair_div_low;
-    case "result": return r.passed ? 0 : 1;
+    case "tech": return null;
     default:
       if (key.charAt(0) === "y" && key.length === 5) {
         const f = r.fin && r.fin[key.slice(1)];
@@ -1311,9 +1324,17 @@ function field(r, key) {
 }
 
 function compare(a, b) {
+  // المثبت الأول، وبعده الجاهزين للفني
   const pa = pins.has(a.r.symbol) ? 1 : 0;
   const pb = pins.has(b.r.symbol) ? 1 : 0;
   if (pa !== pb) return pb - pa;
+  const ra = a.why.length === 0 ? 0 : 1;
+  const rb = b.why.length === 0 ? 0 : 1;
+  if (sortKey === "tech") {
+    if (ra !== rb) return (ra - rb) * sortDir;
+    return 0;
+  }
+  if (ra !== rb) return ra - rb;
   const av = field(a.r, sortKey);
   const bv = field(b.r, sortKey);
   if (av === null && bv === null) return 0;
@@ -1353,6 +1374,10 @@ function rowHtml(r, why) {
     '<td class="pin' + (pinned ? " on" : "") + '" data-pin="' + r.symbol + '">' + (pinned ? "📌" : "☆") + "</td>",
     '<td class="sym">' + r.symbol.replace(".SR", "") + "</td>",
     '<td class="name">' + (r.name_ar || r.name_en || "") + "</td>",
+    '<td class="tech ' + (why.length ? "tech-bad" : "tech-ready") + '" title="جاهز للتحليل الفني">' +
+      (why.length
+        ? '<span class="badge badge-no">✕</span> <span class="tech-reason">' + why.join("، ") + "</span>"
+        : '<span class="badge badge-ok">✓</span>') + "</td>",
     '<td class="num">' + nf(r.price, 2) + "</td>",
     '<td class="num ' + changeClass + '">' + (r.change_pct === null ? "—" : (r.change_pct > 0 ? "+" : "") + nf(r.change_pct, 2)) + "</td>",
     perfCell(r.perf_1w),
@@ -1365,9 +1390,7 @@ function rowHtml(r, why) {
     '<td class="num">' + nf(r.earn_yield, 2) + "</td>",
     '<td class="num">' + capText(r.mkt_cap) + "</td>",
     '<td class="num">' + rangeText(r.fair_pe_low, r.fair_pe_high) + "</td>",
-    '<td class="num">' + rangeText(r.fair_div_low, r.fair_div_high) + "</td>",
-    '<td class="' + (r.passed ? "ok" : "no") + '">' + (r.passed ? "✅" : "❌") + "</td>",
-    '<td class="why">' + (why.length ? why.join("، ") : "") + "</td>"
+    '<td class="num">' + rangeText(r.fair_div_low, r.fair_div_high) + "</td>"
   ];
   return '<tr class="' + (pinned ? "pinned" : "") + '">' + cells.join("") + "</tr>";
 }
@@ -1375,16 +1398,21 @@ function rowHtml(r, why) {
 function render() {
   const f = currentFilters();
   const all = DATA.filter(r => matches(r, f.q)).map(r => ({r: r, why: evaluate(r, f)}));
-  const rows = f.onlyPass ? all.filter(x => x.why.length === 0) : all;
+  const rows = f.onlyReady ? all.filter(x => x.why.length === 0) : all;
   rows.sort(compare);
   document.getElementById("rows").innerHTML = rows.map(x => rowHtml(x.r, x.why)).join("");
   const passed = rows.filter(x => x.why.length === 0);
   document.getElementById("passing").innerHTML = all.length
-    ? "عدّى الشروط: <b>" + passed.length + "</b> من " + all.length +
+    ? "جاهز للفني: <b>" + passed.length + "</b> من " + all.length +
       (passed.length ? " — " + passed.map(x => x.r.symbol.replace(".SR", "")).join(" · ") : "")
     : "مفيش صفوف مطابقة للبحث";
+  const sortedTh = document.querySelector('th[data-key="' + sortKey + '"]');
+  const sortName = sortedTh ? sortedTh.textContent.trim() : sortKey;
+  const sortDirText = sortKey === "tech"
+    ? (sortDir > 0 ? " (الجاهزين الأول)" : " (المرفوضين الأول)")
+    : (sortDir < 0 ? " (الأعلى)" : " (الأقل)");
   document.getElementById("foot").textContent =
-    META + " · المثبت " + pins.size + " · الترتيب: " + sortKey + (sortDir < 0 ? " (الأعلى)" : " (الأقل)") +
+    META + " · المثبت " + pins.size + " · الترتيب: " + sortName + sortDirText +
     " · ده تقدير وتجميع بيانات، مش نصيحة استثمارية.";
   document.querySelectorAll("th[data-key]").forEach(th => {
     th.classList.toggle("sorted", th.dataset.key === sortKey);
@@ -1405,7 +1433,7 @@ document.querySelectorAll("th[data-key]").forEach(th => {
     const key = th.dataset.key;
     if (key === "pin") return;
     if (sortKey === key) sortDir = -sortDir;
-    else { sortKey = key; sortDir = (key === "symbol" || key === "name") ? 1 : -1; }
+    else { sortKey = key; sortDir = (key === "symbol" || key === "name" || key === "tech") ? 1 : -1; }
     render();
   });
 });
@@ -1413,7 +1441,13 @@ document.querySelectorAll("th[data-key]").forEach(th => {
 ["q", "maxPe", "minDiv", "minEarn", "minCap", "minPrice", "maxPrice"].forEach(id => {
   document.getElementById(id).addEventListener("input", render);
 });
-document.getElementById("onlyPass").addEventListener("change", render);
+document.getElementById("onlyReady").addEventListener("click", () => {
+  const btn = document.getElementById("onlyReady");
+  const on = !btn.classList.contains("on");
+  btn.classList.toggle("on", on);
+  btn.setAttribute("aria-pressed", on ? "true" : "false");
+  render();
+});
 
 function setDefault(id, value) {
   if (value !== null && value !== undefined) document.getElementById(id).value = value;
@@ -1546,8 +1580,8 @@ def to_screener_csv_row(record):
         "perf_1m_pct": record.get("perf_1m") if record.get("perf_1m") is not None else "",
         "perf_3m_pct": record.get("perf_3m") if record.get("perf_3m") is not None else "",
         "perf_1y_pct": record.get("perf_1y") if record.get("perf_1y") is not None else "",
-        "passed": "نعم" if not record["reasons"] else "لا",
-        "reason": "، ".join(record["reasons"]),
+        "tech_ready": "نعم" if not record["reasons"] else "لا",
+        "tech_reason": "، ".join(record["reasons"]),
     }
 
 
@@ -1667,7 +1701,7 @@ def run_screener(args, parser):
         print("مفيش ولا سهم رجع بيانات. يمكن الرموز غلط أو الاتصال بالانترنت واقف.")
         return 1
 
-    records = sort_records(records, args.sort)
+    records = sort_ready_first(sort_records(records, args.sort))
     print_screener(records, args.sort, skipped)
 
     if args.csv:
